@@ -16,6 +16,16 @@ const handlePing: Handler = async (_req, query) => {
   return { statusCode: 200, headers: { 'Content-Type': r.contentType }, body: r.body }
 }
 
+const handleGetOpenSubsonicExtensions: Handler = async (_req, query) => {
+  const r = okResponse(query, {
+    openSubsonicExtensions: [
+      { name: 'songLyrics', versions: [1] },
+      { name: 'httpFormPost', versions: [1] },
+    ],
+  })
+  return { statusCode: 200, headers: { 'Content-Type': r.contentType }, body: r.body }
+}
+
 const handleGetUser: Handler = async (_req, query) => {
   const config = await getServerConfig()
   const r = okResponse(query, {
@@ -77,23 +87,7 @@ const handleGetAlbumList2: Handler = async (_req, query) => {
 
   const songs = await songloft.songs.list({ limit: 100000 })
 
-  const albumMap = new Map<string, { artist: string; songCount: number; id: number; created: string }>()
-  for (const song of songs) {
-    const album = song.album || 'Unknown'
-    if (!albumMap.has(album)) {
-      albumMap.set(album, { artist: song.artist, songCount: 0, id: song.id, created: (song as any).added_at || '' })
-    }
-    albumMap.get(album)!.songCount++
-  }
-
-  let albums = Array.from(albumMap.entries()).map(([name, info]) => ({
-    id: `al-${info.id}`,
-    name,
-    artist: info.artist,
-    songCount: info.songCount,
-    coverArt: `al-${info.id}`,
-    created: info.created,
-  }))
+  let albums = Array.from(collectAlbums(songs).values())
 
   if (type === 'alphabeticalByName') {
     albums.sort((a, b) => a.name.localeCompare(b.name))
@@ -175,10 +169,13 @@ const handleGetAlbum: Handler = async (_req, query) => {
     album: {
       id,
       name: albumName,
-      artist: seedSong.artist,
+      artist: seedSong.artist || 'Unknown',
+      artistId: `ar-${seedSong.artist || 'Unknown'}`,
       songCount: albumSongs.length,
+      duration: Math.round(albumSongs.reduce((sum, song) => sum + (song.duration || 0), 0)),
       coverArt: id,
-      song: albumSongs.map(s => songToSubsonic(s)),
+      created: (seedSong as any).added_at || (seedSong as any).addedAt || '',
+      song: await songsToSubsonic(albumSongs, allSongs),
     }
   })
   return { statusCode: 200, headers: { 'Content-Type': r.contentType }, body: r.body }
@@ -191,23 +188,9 @@ const handleGetArtist: Handler = async (_req, query) => {
   const allSongs = await songloft.songs.list({ limit: 100000 })
   const artistSongs = allSongs.filter(s => (s.artist || 'Unknown') === artistName)
 
-  const albumMap = new Map<string, { id: number; songCount: number; created: string }>()
-  for (const song of artistSongs) {
-    const album = song.album || 'Unknown'
-    if (!albumMap.has(album)) {
-      albumMap.set(album, { id: song.id, songCount: 0, created: (song as any).added_at || '' })
-    }
-    albumMap.get(album)!.songCount++
-  }
-
-  const albums = Array.from(albumMap.entries()).map(([name, info]) => ({
-    id: `al-${info.id}`,
-    name,
-    artist: artistName,
-    songCount: info.songCount,
-    coverArt: `al-${info.id}`,
-    created: info.created,
-  }))
+  const albumNames = new Set(artistSongs.map(song => song.album || 'Unknown'))
+  const albums = Array.from(collectAlbums(allSongs).values())
+    .filter(album => albumNames.has(album.name))
 
   const r = okResponse(query, {
     artist: { id, name: artistName, albumCount: albums.length, coverArt: id, album: albums }
@@ -223,7 +206,7 @@ const handleGetMusicDirectory: Handler = async (_req, query) => {
     const allSongs = await songloft.songs.list({ limit: 100000 })
     const artistSongs = allSongs.filter(s => (s.artist || 'Unknown') === artistName)
     const r = okResponse(query, {
-      directory: { id, name: artistName, child: artistSongs.map(s => songToSubsonic(s)) }
+      directory: { id, name: artistName, child: await songsToSubsonic(artistSongs, allSongs) }
     })
     return { statusCode: 200, headers: { 'Content-Type': r.contentType }, body: r.body }
   }
@@ -239,7 +222,7 @@ const handleGetMusicDirectory: Handler = async (_req, query) => {
     const allSongs = await songloft.songs.list({ limit: 100000 })
     const albumSongs = allSongs.filter(s => (s.album || 'Unknown') === albumName)
     const r = okResponse(query, {
-      directory: { id, name: albumName, child: albumSongs.map(s => songToSubsonic(s)) }
+      directory: { id, name: albumName, child: await songsToSubsonic(albumSongs, allSongs) }
     })
     return { statusCode: 200, headers: { 'Content-Type': r.contentType }, body: r.body }
   }
@@ -284,10 +267,12 @@ const handleSearch3: Handler = async (_req, query) => {
   const albumOffset = parseInt(query.get('albumOffset') || '0')
 
   const songs = q ? await searchAllSongs(q) : await songloft.songs.list({ limit: hostSearchLimit })
-  const songResults = songs.slice(songOffset, songOffset + songCount).map(s => songToSubsonic(s))
+  const librarySongs = q ? await songloft.songs.list({ limit: hostSearchLimit }) : songs
+  const albums = collectAlbums(librarySongs)
+  const songResults = songs.slice(songOffset, songOffset + songCount).map(s => songToSubsonic(s, albums))
 
   const artistSet = new Map<string, any>()
-  const albumSet = new Map<string, any>()
+  const albumSet = new Map<string, SubsonicAlbum>()
   for (const s of songs) {
     const artist = s.artist || 'Unknown'
     if (!artistSet.has(artist)) {
@@ -295,7 +280,8 @@ const handleSearch3: Handler = async (_req, query) => {
     }
     const album = s.album || 'Unknown'
     if (!albumSet.has(album)) {
-      albumSet.set(album, { id: `al-${s.id}`, name: album, artist, coverArt: `al-${s.id}` })
+      const info = albums.get(album)
+      if (info) albumSet.set(album, info)
     }
   }
 
@@ -316,7 +302,9 @@ const handleSearch2: Handler = async (_req, query) => {
   const albumCount = Math.min(parseInt(query.get('albumCount') || '20'), 100)
 
   const songs = q ? await searchAllSongs(q) : await songloft.songs.list({ limit: hostSearchLimit })
-  const songResults = songs.slice(0, songCount).map(s => songToSubsonic(s))
+  const librarySongs = q ? await songloft.songs.list({ limit: hostSearchLimit }) : songs
+  const albums = collectAlbums(librarySongs)
+  const songResults = songs.slice(0, songCount).map(s => songToSubsonic(s, albums))
 
   const artistSet = new Map<string, any>()
   const albumSet = new Map<string, any>()
@@ -327,7 +315,8 @@ const handleSearch2: Handler = async (_req, query) => {
     }
     const album = s.album || 'Unknown'
     if (!albumSet.has(album)) {
-      albumSet.set(album, { id: `al-${s.id}`, title: album, artist, isDir: 'true', coverArt: `al-${s.id}`, parent: '1' })
+      const id = albums.get(album)?.id || `al-${s.id}`
+      albumSet.set(album, { id, title: album, artist, isDir: 'true', coverArt: id, parent: '1' })
     }
   }
 
@@ -590,7 +579,7 @@ const handleGetPlaylist: Handler = async (_req, query) => {
     return { statusCode: 200, headers: { 'Content-Type': r.contentType }, body: r.body }
   }
   const songs = await songloft.playlists.getSongs(id, { limit: 10000 })
-  const entries = songs.map(s => songToSubsonic(s))
+  const entries = await songsToSubsonic(songs)
   const pl: any = playlist
   const totalDuration = songs.reduce((sum, s) => sum + ((s as any).duration || 0), 0)
   const r = okResponse(query, {
@@ -755,7 +744,8 @@ const handleGetSong: Handler = async (_req, query) => {
     const r = errorResponse(query, 70, 'Song not found')
     return { statusCode: 200, headers: { 'Content-Type': r.contentType }, body: r.body }
   }
-  const r = okResponse(query, { song: songToSubsonic(song) })
+  const [entry] = await songsToSubsonic([song])
+  const r = okResponse(query, { song: entry })
   return { statusCode: 200, headers: { 'Content-Type': r.contentType }, body: r.body }
 }
 
@@ -763,13 +753,13 @@ const handleGetSong: Handler = async (_req, query) => {
 
 const handleGetStarred: Handler = async (_req, query) => {
   const songs = await songloft.playlists.getSongs(1, { limit: 100000 })
-  const r = okResponse(query, { starred: { song: songs.map(s => songToSubsonic(s)), album: [], artist: [] } })
+  const r = okResponse(query, { starred: { song: await songsToSubsonic(songs), album: [], artist: [] } })
   return { statusCode: 200, headers: { 'Content-Type': r.contentType }, body: r.body }
 }
 
 const handleGetStarred2: Handler = async (_req, query) => {
   const songs = await songloft.playlists.getSongs(1, { limit: 100000 })
-  const r = okResponse(query, { starred2: { song: songs.map(s => songToSubsonic(s)), album: [], artist: [] } })
+  const r = okResponse(query, { starred2: { song: await songsToSubsonic(songs), album: [], artist: [] } })
   return { statusCode: 200, headers: { 'Content-Type': r.contentType }, body: r.body }
 }
 
@@ -813,7 +803,8 @@ const handleGetScanStatus: Handler = async (_req, query) => {
 const handleGetRandomSongs: Handler = async (_req, query) => {
   const size = Math.min(parseInt(query.get('size') || '10'), 500)
   const genre = query.get('genre') || ''
-  let songs = await songloft.songs.list({ limit: 100000 })
+  const librarySongs = await songloft.songs.list({ limit: 100000 })
+  let songs = [...librarySongs]
 
   if (genre) {
     songs = songs.filter(s => (s as any).genre === genre)
@@ -825,7 +816,7 @@ const handleGetRandomSongs: Handler = async (_req, query) => {
     [songs[i], songs[j]] = [songs[j], songs[i]]
   }
 
-  const r = okResponse(query, { randomSongs: { song: songs.slice(0, size).map(s => songToSubsonic(s)) } })
+  const r = okResponse(query, { randomSongs: { song: await songsToSubsonic(songs.slice(0, size), librarySongs) } })
   return { statusCode: 200, headers: { 'Content-Type': r.contentType }, body: r.body }
 }
 
@@ -865,7 +856,7 @@ const handleGetSongsByGenre: Handler = async (_req, query) => {
   const filtered = songs.filter(s => (s as any).genre === genre)
   const paged = filtered.slice(offset, offset + count)
 
-  const r = okResponse(query, { songsByGenre: { song: paged.map(s => songToSubsonic(s)) } })
+  const r = okResponse(query, { songsByGenre: { song: await songsToSubsonic(paged, songs) } })
   return { statusCode: 200, headers: { 'Content-Type': r.contentType }, body: r.body }
 }
 
@@ -936,15 +927,58 @@ const handleGetTopSongs: Handler = async (_req, query) => {
   }
   const allSongs = await songloft.songs.list({ limit: 100000 })
   const artistSongs = allSongs.filter(s => s.artist === artistName).slice(0, 50)
-  const r = okResponse(query, { topSongs: { song: artistSongs.map(s => songToSubsonic(s)) } })
+  const r = okResponse(query, { topSongs: { song: await songsToSubsonic(artistSongs, allSongs) } })
   return { statusCode: 200, headers: { 'Content-Type': r.contentType }, body: r.body }
 }
 
 // --- Helpers ---
 
-function songToSubsonic(s: any) {
+interface SubsonicAlbum {
+  id: string
+  name: string
+  artist: string
+  artistId: string
+  songCount: number
+  duration: number
+  coverArt: string
+  created: string
+}
+
+function collectAlbums(songs: any[]): Map<string, SubsonicAlbum> {
+  const albums = new Map<string, SubsonicAlbum>()
+  for (const song of songs) {
+    const name = song.album || 'Unknown'
+    if (!albums.has(name)) {
+      const id = `al-${song.id}`
+      const artist = song.artist || 'Unknown'
+      albums.set(name, {
+        id, name, artist, artistId: `ar-${artist}`,
+        songCount: 0, duration: 0, coverArt: id,
+        created: song.added_at || song.addedAt || '',
+      })
+    }
+    const album = albums.get(name)!
+    album.songCount++
+    album.duration += song.duration || 0
+  }
+  for (const album of albums.values()) {
+    album.duration = Math.round(album.duration)
+  }
+  return albums
+}
+
+async function songsToSubsonic(songs: any[], librarySongs?: any[]) {
+  if (songs.length === 0) return []
+  const albums = collectAlbums(librarySongs ?? await songloft.songs.list({ limit: hostSearchLimit }))
+  return songs.map(song => songToSubsonic(song, albums))
+}
+
+function songToSubsonic(s: any, albums: Map<string, SubsonicAlbum>) {
   const fp = s.file_path || s.filePath || ''
   const suffix = s.format || fp.split('.').pop() || 'mp3'
+  const album = s.album || 'Unknown'
+  const artist = s.artist || 'Unknown'
+  const albumId = albums.get(album)?.id || `al-${s.id}`
   const mimeMap: Record<string, string> = {
     mp3: 'audio/mpeg', flac: 'audio/flac', m4a: 'audio/mp4',
     ogg: 'audio/ogg', wav: 'audio/wav', wma: 'audio/x-ms-wma', aac: 'audio/aac',
@@ -952,10 +986,12 @@ function songToSubsonic(s: any) {
   }
   return {
     id: String(s.id),
-    parent: '1',
+    parent: albumId,
+    albumId,
+    artistId: `ar-${artist}`,
     title: s.title || '',
-    artist: s.artist || '',
-    album: s.album || '',
+    artist,
+    album,
     year: s.year || 0,
     genre: s.genre || '',
     duration: s.duration || 0,
@@ -964,8 +1000,8 @@ function songToSubsonic(s: any) {
     contentType: mimeMap[suffix] || 'audio/mpeg',
     suffix,
     path: fp || `${s.artist || 'Unknown'}/${s.title || 'Unknown'}.${suffix}`,
-    isDir: 'false',
-    isVideo: 'false',
+    isDir: false,
+    isVideo: false,
     coverArt: String(s.id),
     type: 'music',
     created: s.added_at || s.addedAt || s.updated_at || s.updatedAt || '',
@@ -978,6 +1014,8 @@ const routes: Record<string, Handler> = {
   // System
   '/rest/ping.view': handlePing,
   '/rest/ping': handlePing,
+  '/rest/getOpenSubsonicExtensions.view': handleGetOpenSubsonicExtensions,
+  '/rest/getOpenSubsonicExtensions': handleGetOpenSubsonicExtensions,
   '/rest/getLicense.view': handlePing,
   '/rest/getLicense': handlePing,
   '/rest/getUser.view': handleGetUser,
@@ -1130,6 +1168,9 @@ export async function handleServerRoute(req: HTTPRequest): Promise<HTTPResponse 
   // Subsonic REST API 路由
   const handler = routes[path]
   if (!handler) return null
+
+  // OpenSubsonic requires extension discovery to work without credentials.
+  if (handler === handleGetOpenSubsonicExtensions) return handler(req, query)
 
   // Subsonic 认证验证
   if (!await validateAuth(query)) {
